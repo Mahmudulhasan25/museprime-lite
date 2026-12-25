@@ -1,0 +1,146 @@
+name: Build MusePrime Lite Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    name: Android ARM64 Lite (Signed APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      VER: "0.9.8"
+      TAG: "v0.9.8-lite"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Unpack source zip (if uploaded as project.zip)
+        run: |
+          if [ -f project.zip ]; then unzip -o -q project.zip; fi
+          ls
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android SDK/NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Stamp version 0.9.8
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.VER;
+            for (const p of ["package.json", "src-tauri/tauri.conf.json"]) {
+              const j = JSON.parse(fs.readFileSync(p, "utf8"));
+              j.version = ver;
+              fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+            }
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+            fs.writeFileSync("src-tauri/Cargo.toml", cargo.replace(/^version = "[^"]+"/m, `version = "${ver}"`));
+          '
+
+      - run: npm ci
+      - run: npm run tauri -- android init --ci --skip-targets-install
+
+      - name: Patch Gradle release signing
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib
+          f = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          s = f.read_text()
+          if "keystore.properties" not in s:
+              assert "import java.util.Properties" in s
+              assert "android {" in s
+              assert 'getByName("release") {' in s
+              s = s.replace("android {", '''android {
+              signingConfigs {
+                  create("release") {
+                      val props = Properties()
+                      val pf = rootProject.file("keystore.properties")
+                      if (pf.exists()) { pf.inputStream().use { props.load(it) } }
+                      storeFile = file(props.getProperty("storeFile") ?: "release.keystore")
+                      storePassword = props.getProperty("storePassword")
+                      keyAlias = props.getProperty("keyAlias")
+                      keyPassword = props.getProperty("keyPassword")
+                  }
+              }''', 1)
+              s = s.replace('getByName("release") {', 'getByName("release") { signingConfig = signingConfigs.getByName("release")', 1)
+              f.write_text(s)
+          assert 'signingConfig = signingConfigs.getByName("release")' in f.read_text()
+          PYEOF
+
+      - name: Configure signing keystore (encrypted release.p12 in repo, password in secret)
+        env:
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+        run: |
+          if [ -z "$KEY_STORE_PASSWORD" ]; then
+            echo "::error::KEY_STORE_PASSWORD secret is missing."
+            exit 1
+          fi
+          cp release.p12 "$RUNNER_TEMP/release.p12"
+          cat > src-tauri/gen/android/keystore.properties <<EOF
+          storeFile=$RUNNER_TEMP/release.p12
+          storePassword=$KEY_STORE_PASSWORD
+          keyAlias=appkey
+          keyPassword=$KEY_STORE_PASSWORD
+          EOF
+
+      - name: Build signed APK
+        run: npm run tauri -- android build --apk --target aarch64 --ci
+
+      - name: Collect & verify signed APK
+        run: |
+          mkdir -p out
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' ! -name '*-unsigned.apk' | sort | head -n 1)
+          if [ -z "$apk" ]; then
+            echo "::error::No signed APK found"
+            find src-tauri/gen/android/app/build/outputs/apk -type f || true
+            exit 1
+          fi
+          echo "Using signed APK: $apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
+          cp "$apk" "out/MusePrime_${VER}-lite_android.apk"
+          ls -lh out
+          unzip -l "out/MusePrime_${VER}-lite_android.apk" | sort -k1 -nr | head -20
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: museprime-lite-android-apk
+          path: out/MusePrime_*_android.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* --target "$GITHUB_SHA" --title "MusePrime v${VER} Lite (personal build)" --notes "Personal size-reduced build of MusePrime v0.9.8 (Apache-2.0). Design/UI/name/icon unchanged. Removed: sing-box proxy engine, PDF preview library. Telemetry off by default, official updater disabled. Different signing key: uninstall official app before installing."
+          fi
